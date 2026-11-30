@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -472,6 +473,22 @@ function snapshot() {
     pickOwn: (() => { const p = brk && brk.parentNode; return p ? { tag: p.tagName.toLowerCase(), cls: p.className, open: !!p.open,
       summary: (p.querySelector("summary") || {}).textContent || null } : null; })(),
     sessionSurprise: sess().has("clockbot.surprise") ? sess().get("clockbot.surprise") : null,
+    // design A's guided page: the break panel's now line, the store side, the steps, the footer
+    bodyGuide: body.classList.contains("guide"),
+    bodyResetting: body.classList.contains("is-resetting"),
+    nowH: txt("#now-h"),
+    nowSub: txt("#now-sub"),
+    stepClasses: root.querySelectorAll(".now-steps li").map((li) => li.className),
+    goText: txt("#surprise-btn .go-t"),
+    storeTone: (() => { const e = root.querySelector("#store"); return e ? e.getAttribute("data-tone") : null; })(),
+    storeWord: txt("#store-word"),
+    storeSub: txt("#store-sub"),
+    clockCap: txt("#clock .cap"),
+    dialTime: txt("#dc-time"),
+    footText: txt(".guide-foot"),
+    footHref: (() => { const a = root.querySelector(".guide-foot a"); return a ? a.getAttribute("href") : null; })(),
+    gridFirst: (() => { const g = root.querySelector(".grid"); const c = g && g.children[0]; return c ? c.id : null; })(),
+    faultsInDisclosure: (() => { const g = root.querySelector("#break-grid"); const p = g && g.parentNode; return p ? p.tagName.toLowerCase() : null; })(),
   };
 }
 
@@ -526,7 +543,7 @@ process.stdin.on("end", () => { mode = JSON.parse(stdinBuf); modeResolve(); main
     payload = json.dumps({"configPayload": config_payload, "waitConfig": wait_config,
                           "world": world, "script": script, "session": session})
     r = subprocess.run(
-        [node, "-e", harness_js, str(STATIC)],
+        [node, "-e", harness_js, os.environ.get("CLOCKBOT_STATIC_DIR") or str(STATIC)],  # a copy, to show a test RED on old code
         input=payload, capture_output=True, text=True, timeout=30,
     )
     assert r.returncode == 0, f"node failed:\n{r.stderr}"
@@ -544,9 +561,8 @@ def test_public_demo_static_banner_and_control_hiding():
 
     # 2. Public demo mode: banner shown, write controls hidden/disabled, no Approve/Deny, Break it shown.
     pub = _run_dashboard_dom({"public_demo": True, "chaos_url": "https://demo.example.com/chaos", "app": "shop", "readings": [], "switches": {}})
-    want_banner = "Public demo: press Surprise me and watch Clockbot work. The kill switch and approvals are off here; the video shows them."
     assert pub["isPublicClass"] is True
-    assert pub["bannerText"] == want_banner
+    assert pub["bannerText"] is None and pub["bodyGuide"] is True  # the guided page says it in its break panel, not a banner
     assert pub["killboxHidden"] is True
     assert pub["lockFormHidden"] is True
     assert pub["apTokenHidden"] is True

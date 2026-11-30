@@ -779,104 +779,6 @@ dialog.vc-dialog::backdrop { background: rgba(2, 3, 8, 0.72); }
   .break-msg { margin-top: 4px; font-size: 11px; line-height: 1.25; min-height: 0; }
 }
 
-/* ---- The relay (demo layout) ---- all rules scoped under body.relay; the operator layout above is untouched. */
-body.relay { --paper:#eceef4; --paper-ink:#070a16; --paper-green:#12a065; --r-surface:#0d1122; --r-ink:#e6e9f5; --r-ink-2:#b0b8d6; --r-ink-3:#7a84a8; --r-line:rgba(154,174,255,.14); --r-line-2:rgba(154,174,255,.28); }
-body.relay .grid { display:none; }
-body.relay [data-show] { display:none; }
-body.relay[data-page="arrive"] [data-show~="arrive"] { display:block; }
-body.relay[data-page="waiting"] [data-show~="waiting"] { display:block; }
-body.relay[data-page="running"] [data-show~="running"] { display:block; }
-body.relay[data-page="done"] [data-show~="done"] { display:block; }
-/* the page hides some shown elements with the hidden attribute (bot-reveal, .cust);
-   an author display rule would beat the UA default, so hidden must win back here */
-body.relay [data-show][hidden] { display:none; }
-body.relay .honest { max-width:1060px; margin:10px auto 0; padding:12px 18px; border:1px solid var(--r-line); border-left:3px solid var(--paper-green); border-radius:10px; background:var(--r-surface); }
-body.relay .honest-line { margin:0; color:var(--r-ink); font-size:15px; line-height:1.5; }
-body.relay .honest-go { margin:6px 0 0; }
-body.relay .honest-go a { color:var(--r-ink-2); font-size:13px; }
-body.relay .relay-main { max-width:1060px; margin:14px auto 24px; padding:0 18px; display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; align-items:stretch; }
-body.relay .leg { border:1px dashed var(--r-line); border-radius:14px; background:var(--r-surface); padding:14px 16px 16px; position:relative; color:var(--r-ink); min-height:320px; }
-body.relay .leg .num { margin:0 0 4px; font-size:12px; font-weight:700; letter-spacing:.14em; color:var(--r-ink-3); text-transform:uppercase; }
-body.relay .leg-t { margin:0 0 10px; font-size:17px; color:var(--r-ink); }
-body.relay .leg-s { margin:4px 0 10px; font-size:13px; color:var(--r-ink-2); line-height:1.45; }
-body.relay .leg-sub { margin:6px 0 8px; font-size:13px; color:var(--r-ink-2); line-height:1.45; }
-body.relay .leg.is-cold { opacity:.72; }
-body.relay .leg.is-spent { opacity:.55; border-style:solid; }
-body.relay .leg.is-hot { border-style:solid; border-color:var(--r-line-2); box-shadow:0 0 0 1px var(--r-line-2) inset; }
-body.relay .leg.grd.is-hot { background:var(--paper); border-color:var(--paper); }
-body.relay .leg.grd.is-hot .leg-t, body.relay .leg.grd.is-hot .num { color:var(--paper-ink); }
-body.relay .leg.grd.is-hot .leg-sub, body.relay .leg.grd.is-hot .grd-intro { color:#3b415c; }
-body.relay .leg.grd.is-hot .grd-legend { display:none; }
-body.relay .leg.you #break-title { display:none; }
-body.relay .leg.you .brk { display:block; width:100%; text-align:left; margin:0 0 8px; background:#131a33; color:var(--r-ink); border:1px solid var(--r-line-2); border-radius:10px; padding:10px 12px; cursor:pointer; font:inherit; }
-body.relay .leg.you .brk:hover:not(:disabled) { border-color:#8fa2ff; }
-body.relay .leg.you .brk:disabled { opacity:.5; cursor:default; }
-body.relay .brk-h { display:block; font-weight:600; font-size:14px; }
-body.relay .brk-t { display:block; color:var(--r-ink-2); font-size:12px; margin-top:2px; }
-body.relay .receipt { margin-top:10px; border-top:1px solid var(--r-line); padding-top:10px; }
-body.relay .receipt .kv { margin:0; }
-body.relay .receipt .kv-row { display:flex; gap:10px; margin:3px 0; }
-body.relay .receipt dt { min-width:110px; color:var(--r-ink-3); font-size:12px; }
-body.relay .receipt dd { margin:0; color:var(--r-ink); font-size:12px; }
-body.relay .bot-clock { margin:2px 0 10px; }
-body.relay .bar { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:18px; align-items:center; }
-body.relay .bar .cells { display:grid; grid-template-columns:repeat(12,1fr); gap:4px; }
-body.relay .cells i { height:30px; border-radius:4px; background:rgba(51,84,255,var(--o,.16)); border:1px solid var(--r-line); }
-body.relay .cells i.is-now { border-color:var(--blue); box-shadow:0 0 14px rgba(51,84,255,.55); animation:relay-beat 1.3s ease-in-out infinite; }
-@keyframes relay-beat { 50% { opacity:.55; } }
-body.relay .cells i.is-ok { background:var(--paper-green); border-color:var(--paper-green); }
-body.relay .bar-t { margin:6px 0 0; font-family:var(--mono, ui-monospace, monospace); font-size:40px; line-height:1; color:var(--r-ink); }
-body.relay .bar-l { display:flex; justify-content:space-between; margin:4px 0 0; font-size:11px; color:var(--r-ink-3); }
-body.relay #log { border:0; background:transparent; padding:0; margin:0; box-shadow:none; }
-body.relay #log-head { border-bottom:1px solid var(--r-line); }
-body.relay #timeline { max-height:420px; }
-body.relay .bot-run .live { color:var(--paper-green); font-weight:700; margin-right:6px; font-size:11px; letter-spacing:.08em; text-transform:uppercase; }
-body.relay .bot-done-txt { display:block; font-size:14px; color:var(--r-ink); }
-body.relay .grd-intro { margin:0 0 10px; font-size:13px; color:var(--r-ink-2); }
-body.relay .grd-legend .words { margin:0; }
-body.relay .grd-legend .words > div { margin:6px 0; }
-body.relay .grd-legend dt { display:inline-block; font-weight:700; font-size:13px; margin-right:8px; }
-body.relay .grd-legend dd { display:inline; margin:0; font-size:12px; color:var(--r-ink-2); }
-body.relay .w-pass { color:var(--paper-green); }
-body.relay .w-fail { color:#e5484d; }
-body.relay .w-unk { color:#d7a411; }
-body.relay .vc-foot { font-family:inherit; font-size:12px; line-height:1.5; }
-body.relay .backstage { max-width:1060px; margin:0 auto 30px; padding:0 18px; }
-body.relay .backstage-t { font-size:13px; letter-spacing:.12em; text-transform:uppercase; color:var(--r-ink-3); margin:0 0 8px; }
-body.relay .tiles { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
-body.relay .tile { border:1px solid var(--r-line); border-radius:10px; background:var(--r-surface); padding:8px 12px; color:var(--r-ink); font-size:13px; }
-body.relay .tile summary { cursor:pointer; color:var(--r-ink-2); font-weight:600; }
-body.relay .tile[open] summary { margin-bottom:8px; }
-@media (max-width:759px) {
-  body.relay .relay-main { grid-template-columns:1fr; }
-  body.relay[data-page="done"] .relay-main { display:flex; flex-direction:column; }
-  body.relay[data-page="done"] .leg.grd { order:1; }
-  body.relay[data-page="done"] .leg.bot { order:2; }
-  body.relay[data-page="done"] .leg.you { order:3; }
-  body.relay .tiles { grid-template-columns:1fr; }
-  body.relay .bar-t { font-size:32px; }
-  /* the log is not a box with its own scroll on a phone: the page scrolls, so the first row is never half cut under the
-     card above it (the 420px box and the fade mask at its top edge cut the first label) */
-  body.relay #log { max-height:none; }
-  body.relay #timeline { max-height:none; overflow:visible; -webkit-mask-image:none; mask-image:none; }
-}
-@media (prefers-reduced-motion: reduce) { body.relay .cells i.is-now { animation:none; } }
-body.relay .cust { margin:10px 0 0; padding-top:10px; border-top:1px solid var(--r-line); }
-body.relay .cust-t { margin:0 0 6px; font-weight:600; }
-body.relay .cust-rows { margin:0; padding-left:18px; }
-body.relay .cust-rows li { margin:2px 0; }
-body.relay .cust-all { margin:0; }
-body.relay #surprise-btn { border-color:#8fa2ff; background:rgba(143,162,255,.08); }
-body.relay #surprise-btn::before { background:rgba(143,162,255,.55); }
-body.relay #surprise-btn .brk-h { color:#c9d4ff; }
-body.relay .bot-cause { color:var(--r-ink-2); }
-body.relay .bot-reveal { font-weight:600; color:var(--r-ink); }
-body.relay .pick-own { margin-top:10px; }
-body.relay .pick-own > summary { cursor:pointer; color:var(--r-ink-2); font-size:13px; font-weight:600; }
-body.relay .pick-own[open] > summary { margin-bottom:10px; }
-/* the named-fault buttons sit in the ~330px leg: one full-width row each (the operator page's six-column grid, and its
-   media rules, must not squeeze them to 45px; each .brk brings its own bottom margin as the row gap) */
-body.relay .break-grid, body.relay .grid.has-card .break-grid { grid-template-columns:1fr; gap:0; }
 
 /* ---- the guide (demo layout): the real dashboard, scrolling, with the break panel on top ----
    body.guide is set only where a fault injector is configured (chaos_url); the operator page never gets it. */
@@ -967,3 +869,35 @@ body.guide .guide-foot { padding: 4px var(--pad) 40px; display: grid; gap: 4px; 
   body.guide .now-h { font-size: 27px; }
 }
 @media (prefers-reduced-motion: reduce) { body.guide .now-steps li.is-now::before { animation: none; } }
+
+/* the store's side: one plain line on top of the store panel, in shoppers' words */
+body.guide .health-head .headline, body.guide .health-head .health-live, body.guide .health-head .flags { display: none; }  /* operator detail; the store line says it */
+body.guide .store { display: grid; gap: 4px; padding-left: 12px; border-left: 3px solid var(--ink-4); margin-top: 2px; }
+body.guide .store-word { font-size: 18px; line-height: 1.25; font-weight: 600; color: var(--ink); }
+body.guide .store-sub { font-size: 13px; line-height: 1.45; color: var(--ink-2); max-width: 52ch; }
+body.guide .store-sub:empty { display: none; }
+body.guide .store[data-tone="ok"] { border-left-color: var(--green); }
+body.guide .store[data-tone="ok"] .store-word { color: var(--green); }
+body.guide .store[data-tone="bad"] { border-left-color: var(--red); }
+body.guide .store[data-tone="bad"] .store-word { color: #ff8f9a; }
+body.guide .store[data-tone="reset"] { border-left-color: var(--blue-soft); }
+body.guide .store[data-tone="reset"] .store-word { color: var(--blue-soft); }
+body.guide .r-words { display: block; font-size: 12.5px; line-height: 1.3; color: var(--ink-2); margin-bottom: 2px; }
+/* while we reset the store after a run, its readings dip: shown neutral, never as the fault */
+body.guide.is-resetting .reading.bad .r-val, body.guide.is-resetting .reading.bad .r-verdict { color: var(--ink-3); }
+body.guide.is-resetting .stale-note { display: none; }
+body.guide .cap.cap-last { color: var(--amber); }
+body.guide .now-card { margin-top: 12px; font-size: 14px; }
+body.guide .now-card a { color: var(--blue-soft); text-underline-offset: 3px; }
+body.guide .now-card[hidden] { display: none; }
+@media (min-width: 1100px) {
+  body.guide .health { grid-template-columns: minmax(300px, 0.9fr) minmax(0, 2fr); }
+}
+@media (max-width: 759px) {
+  /* a phone page stays a page: long lists scroll in their own box, operator-only panels step aside */
+  body.guide.is-public #approvals { display: none; }
+  body.guide .scroll { max-height: 220px; }
+  body.guide .log { max-height: 70vh; }
+  body.guide .vc-foot, body.guide .vc-past { display: none; }
+  body.guide .readings .r-sub { display: none; }
+}
