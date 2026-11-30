@@ -2272,7 +2272,7 @@
   // ---- The guide (demo layout): the real dashboard, with the break panel on top as the page's one action, a
   // plain-words line for what is happening now, and a caption on each panel. Keyed on chaos_url like the relay it
   // replaces; without chaos_url (your own app) the operator layout is untouched.
-  const GUIDE = { built: false, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null };
+  const GUIDE = { built: false, watched: null, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null };
   const GUIDE_STEPS = ["The store's alarm fires", "Clockbot reads the store", "It applies a fix", "It checks the fix held", "The grader gives its verdict"];
   const CAPTIONS = {
     health: "The practice store's own readings, live. Red means outside its limit.",
@@ -2283,15 +2283,22 @@
     pages: "Messages Clockbot sends to the human on call.",
     past: "Earlier runs, newest first. Open one to read its log.",
   };
-  function guideCardFor(runId) {
+  function guideCardFor(runId, incId) {
     const cards = S.card && Array.isArray(S.card.cards) ? S.card.cards : [];
-    if (!runId) return null;
-    return cards.find((x) => x && String(x.run_id) === String(runId)) || null;
+    return (runId && cards.find((x) => x && String(x.run_id) === String(runId))) ||
+      (incId && cards.find((x) => x && x.incident_id === incId)) || null;
   }
   function guidePhase() {
     // arrive | waiting | running | done, plus the step (0-4) the run is on, from Clockbot's own derived activity
-    const st = relayState();
-    const r = relayRunIncident();
+    let st = relayState();
+    let r = relayRunIncident();
+    // a run this tab watched while it was open stays on its result after it closes (someone else's run included),
+    // until a new run starts or ten minutes pass
+    if (st === "running" && r) GUIDE.watched = r.id;
+    else if (st === "arrive" && GUIDE.watched) {
+      const w = S.incidents.get(GUIDE.watched);
+      if (w && w.d && !w.d.open && typeof w.d.endTs === "number" && nowS() - w.d.endTs < 600) { st = "done"; r = w; }
+    }
     const d = r ? r.d : null;
     let step = -1;
     if (st === "waiting") step = 0;
@@ -2320,11 +2327,17 @@
       head = own ? "The fault is in. Waiting for the store's alarm." : "Someone else broke the store. Waiting for its alarm.";
       sub = `${waitS === null ? "" : `${waitS} s since the break. `}Clockbot starts when the alarm fires, and so does the clock.`;
     } else if (st === "running") {
-      head = step === 2 ? "Clockbot is applying a fix." : step === 3 ? "Clockbot is checking that the fix held." : "Clockbot is reading the store to find the cause.";
-      sub = `${dur(elapsed)} since the alarm.${own ? "" : " Another visitor started this run; you are watching it live."} The log below fills in as it works.`;
+      const other = own ? "" : " Another visitor started this run; you are watching it live.";
+      if (d && d.recovered) {
+        head = "The fix worked. Clockbot is making sure it holds.";
+        sub = `Fixed and verified ${dur(elapsed)} after the alarm. Clockbot keeps reading the store before it closes the incident.${other}`;
+      } else {
+        head = step === 2 ? "Clockbot is applying a fix." : step === 3 ? "Clockbot is checking that the fix held." : "Clockbot is reading the store to find the cause.";
+        sub = `${dur(elapsed)} since the alarm.${other} The log below fills in as it works.`;
+      }
     } else if (st === "done" && d) {
-      head = relayDoneLine(r, d).replace(/ [a-z]+ mode\.$/, "");
-      card = guideCardFor(own ? lb.run_id : S.chaosRun);
+      head = relayDoneLine(r, d).replace(/ \S+ mode\.$/i, "");  // the run mode is operator detail
+      card = guideCardFor(own ? lb.run_id : S.chaosRun, r.id);
       const bits = [];
       const cause = statedCause(r);
       if (cause) bits.push(`Clockbot's stated cause: ${cause}.`);
@@ -2372,8 +2385,7 @@
     GUIDE.steps = GUIDE_STEPS.map((t) => h("li", null, h("span", { text: t })));
     GUIDE.stepsBox = h("ol", { class: "now-steps", "aria-label": "Where the run is" }, GUIDE.steps);
     GUIDE.intro = h("p", { class: "now-intro" },
-      "After you press: the alarm fires, Clockbot reads the store, applies a fix and checks it held, then a separate grader gives its verdict. ",
-      h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: "How it did on real open-source apps, misses included" }), ".");
+      "After you press: the alarm fires, Clockbot reads the store, applies a fix and checks it held, then a separate grader gives its verdict.");
     const act = h("div", { class: "now-act" });
     if (S.publicDemo) {
       GUIDE.surpriseBtn = h("button", { type: "button", class: "go", id: "surprise-btn", onclick: surpriseIt },
